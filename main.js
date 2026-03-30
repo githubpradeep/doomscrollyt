@@ -8,6 +8,7 @@ const LAYOUT = {
   outerPadding: 20,
   gap: 14,
   minPaneWidth: 180,
+  topInset: 42,
 };
 const MOBILE_UA =
   "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
@@ -18,6 +19,7 @@ let paneRects = [];
 let activePaneIndex = -1;
 let currentSeed = Date.now().toString(36);
 let currentCount = 1;
+let requestedCount = null;
 let hoverTimer;
 const ACTIVE_VOLUME = 0.9;
 const CONSOLE_EVENT_PREFIX = "__SHORTS_WALL_EVENT__:";
@@ -107,7 +109,7 @@ async function rebuildPaneViews() {
     return;
   }
 
-  const layout = computeGridLayout();
+  const layout = computeGridLayout(requestedCount);
   if (!layout.rects.length) {
     return;
   }
@@ -115,6 +117,7 @@ async function rebuildPaneViews() {
   destroyPaneViews();
   paneRects = layout.rects;
   currentCount = layout.count;
+  requestedCount = layout.count;
 
   for (let index = 0; index < layout.rects.length; index += 1) {
     const view = new BrowserView({
@@ -160,14 +163,7 @@ async function rebuildPaneViews() {
   startHoverTracking();
 }
 
-function computeGridLayout() {
-  if (!mainWindow) {
-    return { count: 0, rects: [] };
-  }
-
-  const [contentWidth, contentHeight] = mainWindow.getContentSize();
-  const usableWidth = Math.max(320, contentWidth - LAYOUT.outerPadding * 2);
-  const usableHeight = Math.max(320, contentHeight - LAYOUT.outerPadding * 2);
+function computeMaximizedLayout(usableWidth, usableHeight) {
   const maxColumns = Math.max(1, Math.floor((usableWidth + LAYOUT.gap) / (LAYOUT.minPaneWidth + LAYOUT.gap)));
 
   let best = {
@@ -193,10 +189,57 @@ function computeGridLayout() {
     }
   }
 
+  return best;
+}
+
+function computeRequestedLayout(usableWidth, usableHeight, targetCount) {
+  let best = null;
+
+  for (let columns = 1; columns <= targetCount; columns += 1) {
+    const rows = Math.ceil(targetCount / columns);
+    const widthByColumns = Math.floor((usableWidth - LAYOUT.gap * (columns - 1)) / columns);
+    const heightBudget = Math.floor((usableHeight - LAYOUT.gap * (rows - 1)) / rows);
+    const tileWidth = Math.min(widthByColumns, Math.floor((heightBudget * 9) / 16));
+    const tileHeight = Math.floor((tileWidth * 16) / 9);
+    const totalHeight = rows * tileHeight + (rows - 1) * LAYOUT.gap;
+
+    if (tileWidth < LAYOUT.minPaneWidth || totalHeight > usableHeight) {
+      continue;
+    }
+
+    if (!best || tileWidth > best.tileWidth) {
+      best = {
+        count: targetCount,
+        columns,
+        rows,
+        tileWidth,
+        tileHeight,
+      };
+    }
+  }
+
+  return best;
+}
+
+function computeGridLayout(targetCount) {
+  if (!mainWindow) {
+    return { count: 0, rects: [] };
+  }
+
+  const [contentWidth, contentHeight] = mainWindow.getContentSize();
+  const usableWidth = Math.max(320, contentWidth - LAYOUT.outerPadding * 2);
+  const usableHeight = Math.max(320, contentHeight - LAYOUT.outerPadding * 2 - LAYOUT.topInset);
+  const maximized = computeMaximizedLayout(usableWidth, usableHeight);
+  const clampedCount = Math.max(1, Math.min(targetCount || maximized.count, maximized.count));
+  const best = computeRequestedLayout(usableWidth, usableHeight, clampedCount) || maximized;
+
   const rowWidth = best.columns * best.tileWidth + (best.columns - 1) * LAYOUT.gap;
   const totalHeight = best.rows * best.tileHeight + (best.rows - 1) * LAYOUT.gap;
   const startX = LAYOUT.outerPadding + Math.max(0, Math.floor((usableWidth - rowWidth) / 2));
-  const startY = LAYOUT.outerPadding + Math.max(0, Math.floor((usableHeight - totalHeight) / 2));
+  const startY =
+    LAYOUT.outerPadding +
+    LAYOUT.topInset +
+    Math.max(0, Math.floor((usableHeight - totalHeight) / 2));
 
   const rects = [];
   for (let index = 0; index < best.count; index += 1) {
@@ -467,6 +510,9 @@ app.whenReady().then(() => {
 });
 
 ipcMain.handle("wall:configure", async (_event, config) => {
+  if (Number.isFinite(config?.count)) {
+    requestedCount = Math.max(1, Math.floor(config.count));
+  }
   if (config?.seed) {
     currentSeed = String(config.seed);
   }

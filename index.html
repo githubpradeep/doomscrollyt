@@ -8,6 +8,15 @@
   </head>
   <body>
     <main class="shell">
+      <header class="topbar">
+        <label class="slider-group" for="countSlider">
+          <span class="slider-copy">
+            <span class="slider-label">Windows</span>
+            <span id="countValue" class="slider-value"></span>
+          </span>
+          <input id="countSlider" class="count-slider" type="range" min="1" max="1" value="1" />
+        </label>
+      </header>
       <section class="wall-wrap">
         <div id="wall" class="wall" aria-live="polite"></div>
       </section>
