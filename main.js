@@ -20,6 +20,7 @@ let currentSeed = Date.now().toString(36);
 let currentCount = 1;
 let hoverTimer;
 const ACTIVE_VOLUME = 0.9;
+const CONSOLE_EVENT_PREFIX = "__SHORTS_WALL_EVENT__:";
 
 function computeZoomFactor(rect) {
   const widthFactor = rect.width / 390;
@@ -30,6 +31,24 @@ function computeZoomFactor(rect) {
 function applyPaneViewport(view, rect) {
   view.webContents.setUserAgent(MOBILE_UA);
   view.webContents.setZoomFactor(computeZoomFactor(rect));
+}
+
+function emitPaneNavigation(view, direction) {
+  if (!view || view.webContents.isDestroyed()) {
+    return;
+  }
+
+  view.webContents.focus();
+  const keyCode = direction > 0 ? "Down" : "Up";
+
+  view.webContents.sendInputEvent({ type: "keyDown", keyCode });
+  view.webContents.sendInputEvent({ type: "keyUp", keyCode });
+}
+
+function emitWallNavigation(direction) {
+  paneViews.forEach(({ view }) => {
+    emitPaneNavigation(view, direction);
+  });
 }
 
 function createWindow() {
@@ -117,6 +136,25 @@ async function rebuildPaneViews() {
       applyPaneTweaks(view);
       syncPaneState(index);
     });
+    view.webContents.on("console-message", (_event, _level, message) => {
+      if (!message.startsWith(CONSOLE_EVENT_PREFIX)) {
+        return;
+      }
+
+      const eventName = message.slice(CONSOLE_EVENT_PREFIX.length);
+      if (eventName === "ended" || eventName === "next") {
+        emitPaneNavigation(view, 1);
+      }
+      if (eventName === "previous") {
+        emitPaneNavigation(view, -1);
+      }
+      if (eventName === "wall-next") {
+        emitWallNavigation(1);
+      }
+      if (eventName === "wall-previous") {
+        emitWallNavigation(-1);
+      }
+    });
   }
 
   startHoverTracking();
@@ -184,6 +222,8 @@ function applyPaneTweaks(view) {
             active: false,
             volume: ${ACTIVE_VOLUME},
             lastScrollAt: 0,
+            heartbeatId: null,
+            media: null,
           };
         }
 
@@ -229,9 +269,28 @@ function applyPaneTweaks(view) {
             return;
           }
 
+          if (state.media !== media) {
+            state.media = media;
+            media.loop = false;
+            media.removeAttribute("loop");
+            media.addEventListener("ended", () => {
+              console.debug("${CONSOLE_EVENT_PREFIX}ended");
+            });
+            media.addEventListener("pause", () => {
+              if (state.active) {
+                setTimeout(() => {
+                  media.play().catch(() => {});
+                }, 80);
+              }
+            });
+          }
+
           const muteButton =
             document.querySelector(".ytp-mute-button") ||
             document.querySelector("button[aria-keyshortcuts='m']");
+          const playButton =
+            document.querySelector(".ytp-play-button") ||
+            document.querySelector("button[aria-keyshortcuts='k']");
 
           media.defaultMuted = !state.active;
           media.muted = !state.active;
@@ -243,30 +302,11 @@ function applyPaneTweaks(view) {
             muteButton.click();
             media.muted = false;
           }
+
+          if (state.active && media.paused && playButton) {
+            playButton.click();
+          }
         };
-
-        const dispatchDirectionKey = (direction) => {
-          const key = direction > 0 ? "ArrowDown" : "ArrowUp";
-          const code = direction > 0 ? "ArrowDown" : "ArrowUp";
-
-          ["keydown", "keyup"].forEach((type) => {
-            document.dispatchEvent(
-              new KeyboardEvent(type, {
-                key,
-                code,
-                bubbles: true,
-              }),
-            );
-          });
-        };
-
-        const findScrollTarget = () =>
-          document.querySelector("ytd-shorts") ||
-          document.querySelector("[is-shorts]") ||
-          document.querySelector("#shorts-container") ||
-          document.scrollingElement ||
-          document.documentElement ||
-          document.body;
 
         const advanceShort = (direction) => {
           const now = Date.now();
@@ -275,28 +315,7 @@ function applyPaneTweaks(view) {
           }
 
           state.lastScrollAt = now;
-          const scroller = findScrollTarget();
-          const step = Math.max(window.innerHeight * 0.95, 420);
-
-          if (typeof window.scrollBy === "function") {
-            window.scrollBy({
-              top: step * direction,
-              behavior: "smooth",
-            });
-          }
-
-          if (scroller && typeof scroller.scrollBy === "function") {
-            scroller.scrollBy({
-              top: step * direction,
-              behavior: "smooth",
-            });
-          } else if (scroller) {
-            scroller.scrollTop += step * direction;
-          }
-
-          dispatchDirectionKey(direction);
-
-          setTimeout(syncMedia, 320);
+          console.debug("${CONSOLE_EVENT_PREFIX}" + (direction > 0 ? "next" : "previous"));
         };
 
         window.__shortsWallSetState = (nextState) => {
@@ -316,7 +335,9 @@ function applyPaneTweaks(view) {
               }
 
               event.preventDefault();
-              advanceShort(event.deltaY > 0 ? 1 : -1);
+              console.debug(
+                "${CONSOLE_EVENT_PREFIX}" + (event.deltaY > 0 ? "wall-next" : "wall-previous"),
+              );
             },
             { passive: false, capture: true },
           );
@@ -324,6 +345,11 @@ function applyPaneTweaks(view) {
 
         applyStyles();
         syncMedia();
+        if (!state.heartbeatId) {
+          state.heartbeatId = window.setInterval(() => {
+            syncMedia();
+          }, 1000);
+        }
         new MutationObserver(() => {
           applyStyles();
           syncMedia();
