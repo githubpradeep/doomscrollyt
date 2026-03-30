@@ -1,0 +1,12 @@
+{
+  "name": "shorts-wall",
+  "version": "0.1.0",
+  "description": "Desktop wall of YouTube Shorts panes with hover-based audio switching.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^31.7.7"
+  }
+}

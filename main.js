@@ -1,0 +1,457 @@
+const { app, BrowserWindow, BrowserView, ipcMain, screen, session } = require("electron");
+const path = require("path");
+
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
+const SHORTS_URL = "https://www.youtube.com/shorts/";
+const LAYOUT = {
+  outerPadding: 20,
+  gap: 14,
+  minPaneWidth: 180,
+};
+const MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+
+let mainWindow;
+let paneViews = [];
+let paneRects = [];
+let activePaneIndex = -1;
+let currentSeed = Date.now().toString(36);
+let currentCount = 1;
+let hoverTimer;
+const ACTIVE_VOLUME = 0.9;
+
+function computeZoomFactor(rect) {
+  const widthFactor = rect.width / 390;
+  const heightFactor = rect.height / 844;
+  return Math.max(0.38, Math.min(1, Math.min(widthFactor, heightFactor)));
+}
+
+function applyPaneViewport(view, rect) {
+  view.webContents.setUserAgent(MOBILE_UA);
+  view.webContents.setZoomFactor(computeZoomFactor(rect));
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1560,
+    height: 980,
+    minWidth: 1080,
+    minHeight: 760,
+    backgroundColor: "#060606",
+    autoHideMenuBar: true,
+    title: "Shorts Wall",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      sandbox: false,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  mainWindow.loadFile(path.join(__dirname, "index.html"));
+  mainWindow.webContents.on("did-finish-load", async () => {
+    await rebuildPaneViews();
+  });
+  mainWindow.on("resize", async () => {
+    await rebuildPaneViews();
+  });
+  mainWindow.on("closed", () => {
+    stopHoverTracking();
+    destroyPaneViews();
+    mainWindow = null;
+  });
+}
+
+function destroyPaneViews() {
+  if (mainWindow) {
+    paneViews.forEach(({ view }) => {
+      try {
+        mainWindow.removeBrowserView(view);
+      } catch (error) {
+        // Ignore detach errors during teardown.
+      }
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.destroy();
+      }
+    });
+  }
+
+  paneViews = [];
+  paneRects = [];
+  activePaneIndex = -1;
+  mainWindow?.webContents.send("wall:active-pane", -1);
+}
+
+async function rebuildPaneViews() {
+  if (!mainWindow) {
+    return;
+  }
+
+  const layout = computeGridLayout();
+  if (!layout.rects.length) {
+    return;
+  }
+
+  destroyPaneViews();
+  paneRects = layout.rects;
+  currentCount = layout.count;
+
+  for (let index = 0; index < layout.rects.length; index += 1) {
+    const view = new BrowserView({
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        partition: `persist:shorts-wall-${currentSeed}-${index}`,
+      },
+    });
+
+    paneViews.push({ index, view });
+    mainWindow.addBrowserView(view);
+    view.setBackgroundColor("#000000");
+    view.setBounds(layout.rects[index]);
+    applyPaneViewport(view, layout.rects[index]);
+    view.webContents.loadURL(SHORTS_URL);
+
+    view.webContents.on("dom-ready", () => {
+      applyPaneTweaks(view);
+      syncPaneState(index);
+    });
+  }
+
+  startHoverTracking();
+}
+
+function computeGridLayout() {
+  if (!mainWindow) {
+    return { count: 0, rects: [] };
+  }
+
+  const [contentWidth, contentHeight] = mainWindow.getContentSize();
+  const usableWidth = Math.max(320, contentWidth - LAYOUT.outerPadding * 2);
+  const usableHeight = Math.max(320, contentHeight - LAYOUT.outerPadding * 2);
+  const maxColumns = Math.max(1, Math.floor((usableWidth + LAYOUT.gap) / (LAYOUT.minPaneWidth + LAYOUT.gap)));
+
+  let best = {
+    count: 1,
+    columns: 1,
+    rows: 1,
+    tileWidth: usableWidth,
+    tileHeight: Math.floor((usableWidth * 16) / 9),
+  };
+
+  for (let columns = 1; columns <= maxColumns; columns += 1) {
+    const tileWidth = Math.floor((usableWidth - LAYOUT.gap * (columns - 1)) / columns);
+    if (tileWidth < LAYOUT.minPaneWidth) {
+      continue;
+    }
+
+    const tileHeight = Math.floor((tileWidth * 16) / 9);
+    const rows = Math.max(1, Math.floor((usableHeight + LAYOUT.gap) / (tileHeight + LAYOUT.gap)));
+    const count = columns * rows;
+
+    if (count > best.count || (count === best.count && tileWidth > best.tileWidth)) {
+      best = { count, columns, rows, tileWidth, tileHeight };
+    }
+  }
+
+  const rowWidth = best.columns * best.tileWidth + (best.columns - 1) * LAYOUT.gap;
+  const totalHeight = best.rows * best.tileHeight + (best.rows - 1) * LAYOUT.gap;
+  const startX = LAYOUT.outerPadding + Math.max(0, Math.floor((usableWidth - rowWidth) / 2));
+  const startY = LAYOUT.outerPadding + Math.max(0, Math.floor((usableHeight - totalHeight) / 2));
+
+  const rects = [];
+  for (let index = 0; index < best.count; index += 1) {
+    const col = index % best.columns;
+    const row = Math.floor(index / best.columns);
+    rects.push({
+      x: startX + col * (best.tileWidth + LAYOUT.gap),
+      y: startY + row * (best.tileHeight + LAYOUT.gap),
+      width: best.tileWidth,
+      height: best.tileHeight,
+    });
+  }
+
+  return { ...best, rects };
+}
+
+function applyPaneTweaks(view) {
+  view.webContents.executeJavaScript(
+    `
+      (() => {
+        if (!window.__shortsWall) {
+          window.__shortsWall = {
+            active: false,
+            volume: ${ACTIVE_VOLUME},
+            lastScrollAt: 0,
+          };
+        }
+
+        const state = window.__shortsWall;
+
+        const applyStyles = () => {
+          const styleId = "shorts-wall-style";
+          if (document.getElementById(styleId)) {
+            return;
+          }
+
+          const style = document.createElement("style");
+          style.id = styleId;
+          style.textContent = \`
+            ytd-mini-guide-renderer,
+            ytd-guide-renderer,
+            ytd-masthead,
+            tp-yt-app-drawer,
+            #header,
+            #guide,
+            #masthead-container,
+            #comments,
+            #meta,
+            #actions,
+            #menu,
+            #navigation-button,
+            #related,
+            .ytp-chrome-top,
+            .ytp-watermark {
+              display: none !important;
+            }
+
+            html, body, ytd-app {
+              background: #000 !important;
+            }
+          \`;
+          document.head.appendChild(style);
+        };
+
+        const syncMedia = () => {
+          const media = document.querySelector("video");
+          if (!media) {
+            return;
+          }
+
+          const muteButton =
+            document.querySelector(".ytp-mute-button") ||
+            document.querySelector("button[aria-keyshortcuts='m']");
+
+          media.defaultMuted = !state.active;
+          media.muted = !state.active;
+          media.volume = state.active ? state.volume : 0;
+          media.playsInline = true;
+          media.play().catch(() => {});
+
+          if (state.active && media.muted && muteButton) {
+            muteButton.click();
+            media.muted = false;
+          }
+        };
+
+        const dispatchDirectionKey = (direction) => {
+          const key = direction > 0 ? "ArrowDown" : "ArrowUp";
+          const code = direction > 0 ? "ArrowDown" : "ArrowUp";
+
+          ["keydown", "keyup"].forEach((type) => {
+            document.dispatchEvent(
+              new KeyboardEvent(type, {
+                key,
+                code,
+                bubbles: true,
+              }),
+            );
+          });
+        };
+
+        const findScrollTarget = () =>
+          document.querySelector("ytd-shorts") ||
+          document.querySelector("[is-shorts]") ||
+          document.querySelector("#shorts-container") ||
+          document.scrollingElement ||
+          document.documentElement ||
+          document.body;
+
+        const advanceShort = (direction) => {
+          const now = Date.now();
+          if (now - state.lastScrollAt < 280) {
+            return;
+          }
+
+          state.lastScrollAt = now;
+          const scroller = findScrollTarget();
+          const step = Math.max(window.innerHeight * 0.95, 420);
+
+          if (typeof window.scrollBy === "function") {
+            window.scrollBy({
+              top: step * direction,
+              behavior: "smooth",
+            });
+          }
+
+          if (scroller && typeof scroller.scrollBy === "function") {
+            scroller.scrollBy({
+              top: step * direction,
+              behavior: "smooth",
+            });
+          } else if (scroller) {
+            scroller.scrollTop += step * direction;
+          }
+
+          dispatchDirectionKey(direction);
+
+          setTimeout(syncMedia, 320);
+        };
+
+        window.__shortsWallSetState = (nextState) => {
+          Object.assign(state, nextState);
+          syncMedia();
+        };
+
+        window.__shortsWallAdvance = advanceShort;
+
+        if (!window.__shortsWallWheelInstalled) {
+          window.__shortsWallWheelInstalled = true;
+          document.addEventListener(
+            "wheel",
+            (event) => {
+              if (!state.active || Math.abs(event.deltaY) < 18) {
+                return;
+              }
+
+              event.preventDefault();
+              advanceShort(event.deltaY > 0 ? 1 : -1);
+            },
+            { passive: false, capture: true },
+          );
+        }
+
+        applyStyles();
+        syncMedia();
+        new MutationObserver(() => {
+          applyStyles();
+          syncMedia();
+        }).observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+      })();
+    `,
+    true,
+  ).catch(() => {});
+}
+
+function syncPaneState(index) {
+  const pane = paneViews.find((entry) => entry.index === index);
+  if (!pane) {
+    return;
+  }
+
+  const active = index === activePaneIndex;
+  pane.view.webContents.executeJavaScript(
+    `
+      window.__shortsWallSetState?.({
+        active: ${active ? "true" : "false"},
+        volume: ${ACTIVE_VOLUME},
+      });
+      if (${active ? "true" : "false"}) {
+        window.focus();
+        document.body?.focus?.();
+        document.querySelector("video")?.focus?.();
+      }
+    `,
+    true,
+  ).catch(() => {});
+}
+
+function setActivePane(index) {
+  if (index === activePaneIndex) {
+    return;
+  }
+
+  activePaneIndex = index;
+  paneViews.forEach(({ index: paneIndex }) => {
+    syncPaneState(paneIndex);
+  });
+  const activePane = paneViews.find((entry) => entry.index === index);
+  activePane?.view.webContents.focus();
+  mainWindow?.webContents.send("wall:active-pane", index);
+}
+
+function clearActivePane() {
+  if (activePaneIndex === -1) {
+    return;
+  }
+
+  activePaneIndex = -1;
+  paneViews.forEach(({ index }) => {
+    syncPaneState(index);
+  });
+  mainWindow?.webContents.send("wall:active-pane", -1);
+}
+
+function startHoverTracking() {
+  stopHoverTracking();
+
+  hoverTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !paneRects.length) {
+      return;
+    }
+
+    const cursor = screen.getCursorScreenPoint();
+    const contentBounds = mainWindow.getContentBounds();
+    const local = {
+      x: cursor.x - contentBounds.x,
+      y: cursor.y - contentBounds.y,
+    };
+
+    const hoveredIndex = paneRects.findIndex(
+      (rect) =>
+        local.x >= rect.x &&
+        local.x <= rect.x + rect.width &&
+        local.y >= rect.y &&
+        local.y <= rect.y + rect.height,
+    );
+
+    if (hoveredIndex === -1) {
+      clearActivePane();
+      return;
+    }
+
+    setActivePane(hoveredIndex);
+  }, 120);
+}
+
+function stopHoverTracking() {
+  if (hoverTimer) {
+    clearInterval(hoverTimer);
+    hoverTimer = null;
+  }
+}
+
+app.whenReady().then(() => {
+  const partition = session.fromPartition("persist:shorts-wall-bootstrap");
+  partition.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+
+  createWindow();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+ipcMain.handle("wall:configure", async (_event, config) => {
+  if (config?.seed) {
+    currentSeed = String(config.seed);
+  }
+  await rebuildPaneViews();
+  return { ok: true, count: currentCount };
+});
+
+app.on("window-all-closed", () => {
+  stopHoverTracking();
+  destroyPaneViews();
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
